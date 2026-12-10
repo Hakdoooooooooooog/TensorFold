@@ -92,6 +92,8 @@ const spv_gdn_recur align(4) = @embedFile("shaders/spv/gdn_recur.spv").*;
 const spv_writeback align(4) = @embedFile("shaders/spv/writeback.spv").*;
 const spv_router_route align(4) = @embedFile("shaders/spv/router_route.spv").*;
 const spv_moe_nvfp4 align(4) = @embedFile("shaders/spv/moe_nvfp4_tg32.spv").*;
+const spv_moe_q2 align(4) = @embedFile("shaders/spv/moe_q2_tg32.spv").*;
+const spv_moe_q3 align(4) = @embedFile("shaders/spv/moe_q3_tg32.spv").*;
 const spv_swiglu align(4) = @embedFile("shaders/spv/swiglu.spv").*;
 const spv_shared_gua align(4) = @embedFile("shaders/spv/shared_gate_up_act.spv").*;
 const spv_moe_combine align(4) = @embedFile("shaders/spv/moe_combine_shared.spv").*;
@@ -102,6 +104,8 @@ const spv_ple_conv align(4) = @embedFile("shaders/spv/ple_conv.spv").*;
 const spv_router_logits align(4) = @embedFile("shaders/spv/router_logits.spv").*;
 const spv_route_topk align(4) = @embedFile("shaders/spv/route_topk.spv").*;
 const spv_moe_gate_up_silu align(4) = @embedFile("shaders/spv/moe_gate_up_silu.spv").*;
+const spv_moe_gate_up_silu_q2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q2.spv").*;
+const spv_moe_gate_up_silu_q3 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q3.spv").*;
 const spv_argmax_p1 align(4) = @embedFile("shaders/spv/argmax_p1.spv").*;
 const spv_argmax_p2 align(4) = @embedFile("shaders/spv/argmax_p2.spv").*;
 const spv_q8_gemv_sn align(4) = @embedFile("shaders/spv/q8_gemv_sn.spv").*;
@@ -117,7 +121,11 @@ const spv_q4_gemv_sn align(4) = @embedFile("shaders/spv/q4_gemv_sn.spv").*;
 const spv_q4_gemv_m2 align(4) = @embedFile("shaders/spv/q4_gemv_m2.spv").*;
 const spv_q4_gemv_sn_m2 align(4) = @embedFile("shaders/spv/q4_gemv_sn_m2.spv").*;
 const spv_moe_gate_up_silu_m2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_m2.spv").*;
+const spv_moe_gate_up_silu_q2_m2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q2_m2.spv").*;
+const spv_moe_gate_up_silu_q3_m2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q3_m2.spv").*;
 const spv_moe_nvfp4_m2 align(4) = @embedFile("shaders/spv/moe_nvfp4_tg32_m2.spv").*;
+const spv_moe_q2_m2 align(4) = @embedFile("shaders/spv/moe_q2_tg32_m2.spv").*;
+const spv_moe_q3_m2 align(4) = @embedFile("shaders/spv/moe_q3_tg32_m2.spv").*;
 const spv_shared_gua_q4 align(4) = @embedFile("shaders/spv/shared_gate_up_act_q4.spv").*;
 const spv_shared_gua_q4_m2 align(4) = @embedFile("shaders/spv/shared_gate_up_act_q4_m2.spv").*;
 const spv_hc_up_mix_q4 align(4) = @embedFile("shaders/spv/hc_up_mix_q4.spv").*;
@@ -443,6 +451,87 @@ fn preadAligned(fd: std.c.fd_t, dst: []u8, off: u64, scratch: []align(4096) u8) 
     return true;
 }
 
+const FP4_BYTE_TO_Q2_NIB: [256]u8 = blk: {
+    @setEvalBranchQuota(4000);
+    var t: [256]u8 = undefined;
+    for (0..256) |b| {
+        const lo: u8 = @intCast(b & 0xF);
+        const hi: u8 = @intCast((b >> 4) & 0xF);
+        const q_lo: u8 = if (lo < 8) (if (lo < 5) 0 else 1) else (if (lo < 13) 2 else 3);
+        const q_hi: u8 = if (hi < 8) (if (hi < 5) 0 else 1) else (if (hi < 13) 2 else 3);
+        t[b] = q_lo | (q_hi << 2);
+    }
+    break :blk t;
+};
+
+const FP4_NIB_TO_Q3 = [16]u32{ 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 4, 5, 5, 6, 6, 7 };
+
+fn transcodeFp4ToQ2(dst: []u8, src: []const u8) void {
+    for (0..dst.len) |i| {
+        dst[i] = FP4_BYTE_TO_Q2_NIB[src[i * 2]] | (FP4_BYTE_TO_Q2_NIB[src[i * 2 + 1]] << 4);
+    }
+}
+
+fn transcodeFp4ToQ3(dst: []u8, src: []const u8) void {
+    const groups = dst.len / 3;
+    for (0..groups) |g| {
+        const s = src[g * 4 ..];
+        const v: u32 = FP4_NIB_TO_Q3[s[0] & 0xF] |
+            (FP4_NIB_TO_Q3[s[0] >> 4] << 3) |
+            (FP4_NIB_TO_Q3[s[1] & 0xF] << 6) |
+            (FP4_NIB_TO_Q3[s[1] >> 4] << 9) |
+            (FP4_NIB_TO_Q3[s[2] & 0xF] << 12) |
+            (FP4_NIB_TO_Q3[s[2] >> 4] << 15) |
+            (FP4_NIB_TO_Q3[s[3] & 0xF] << 18) |
+            (FP4_NIB_TO_Q3[s[3] >> 4] << 21);
+        dst[g * 3] = @truncate(v);
+        dst[g * 3 + 1] = @truncate(v >> 8);
+        dst[g * 3 + 2] = @truncate(v >> 16);
+    }
+}
+
+fn envExpBits() u8 {
+    if (std.c.getenv("TF_VK_EXP_BITS")) |ep| {
+        const sv = std.mem.span(ep);
+        if (sv.len > 0) {
+            if (sv[0] == '2') return 2;
+            if (sv[0] == '3') return 3;
+            return 4;
+        }
+    }
+    if (std.c.getenv("TF_VK_EXP_Q3")) |ep| {
+        const sv = std.mem.span(ep);
+        if (sv.len > 0 and sv[0] != '0') return 3;
+    }
+    if (std.c.getenv("TF_VK_EXP_Q2")) |ep| {
+        const sv = std.mem.span(ep);
+        if (sv.len > 0 and sv[0] != '0') return 2;
+    }
+    return 4;
+}
+
+fn preadAlignedIntoScratch(fd: std.c.fd_t, len: usize, off: u64, scratch: []align(4096) u8) ?[]const u8 {
+    const lo = off & ~@as(u64, 4095);
+    const lead: usize = @intCast(off - lo);
+    const need = lead + len;
+    const total = (need + 4095) & ~@as(usize, 4095);
+    if (total > scratch.len) return null;
+    var done: usize = 0;
+    while (done < total) {
+        const n = std.c.pread(fd, scratch.ptr + done, total - done, @intCast(lo + done));
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return null;
+        }
+        if (n == 0) {
+            if (done >= need) break;
+            return null;
+        }
+        done += @intCast(n);
+    }
+    return scratch[lead..][0..len];
+}
+
 const ExpertCache = struct {
     const max_bg_workers: usize = 15; // up to 16 total parallel UFS 4.0 pread threads
     const max_shards: usize = 64;
@@ -451,6 +540,7 @@ const ExpertCache = struct {
 
     slots: u32,
     half_slots: u32,
+    exp_bits: u8 = 4,
     w_stride: u32,
     s_stride: u32,
     gate_w: u32,
@@ -603,7 +693,7 @@ const ExpertCache = struct {
                                     ec.dir_fds[fi] = bfd;
                                 }
                             }
-                            const w_sz: u64 = ec.gate_w;
+                            const w_sz: u64 = (@as(u64, ec.gate_w) * 4) / @as(u64, ec.exp_bits);
                             const s_sz: u64 = ec.gate_s;
                             const p_stride: u64 = w_sz + s_sz + 4;
                             const e_stride: u64 = 3 * p_stride;
@@ -626,7 +716,7 @@ const ExpertCache = struct {
                 }
             }
         }
-        if (ec.io_mode == .pread_buf or ec.io_mode == .odirect) {
+        if (ec.io_mode == .pread_buf or ec.io_mode == .odirect or ec.exp_bits != 4) {
             for (0..total_th) |ti| {
                 ec.worker_scratch[ti] = try a.alignedAlloc(u8, .fromByteUnits(4096), scratch_bytes);
             }
@@ -762,7 +852,24 @@ const ExpertCache = struct {
                     return;
                 } else {
                     var ok_w = false;
-                    if (ec.io_mode == .pread) {
+                    if (ec.exp_bits != 4) {
+                        const src_len = (c_len * 4) / @as(usize, ec.exp_bits);
+                        const w_file_off = loc.w_off + (c_off * 4) / @as(usize, ec.exp_bits);
+                        const sc = ec.worker_scratch[tid].?;
+                        if (ec.io_mode == .odirect) {
+                            if (preadAlignedIntoScratch(ec.dir_fds[loc.file_idx], src_len, w_file_off, sc)) |raw| {
+                                if (ec.exp_bits == 2) transcodeFp4ToQ2(wdst, raw) else transcodeFp4ToQ3(wdst, raw);
+                                ok_w = true;
+                            }
+                        }
+                        if (!ok_w) {
+                            const raw = sc[0..src_len];
+                            if (preadAll(bfd, raw, w_file_off)) {
+                                if (ec.exp_bits == 2) transcodeFp4ToQ2(wdst, raw) else transcodeFp4ToQ3(wdst, raw);
+                                ok_w = true;
+                            }
+                        }
+                    } else if (ec.io_mode == .pread) {
                         ok_w = preadAll(bfd, wdst, loc.w_off + c_off);
                     } else {
                         const sc = ec.worker_scratch[tid].?;
@@ -839,10 +946,10 @@ const ExpertCache = struct {
         }
     }
 
-    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32) !ExpertCache {
-        const gate_w: u32 = mi * (d / 2);
+    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8) !ExpertCache {
+        const gate_w: u32 = (mi * (d / 8)) * @as(u32, exp_bits);
         const up_w: u32 = gate_w;
-        const down_w: u32 = d * (mi / 2);
+        const down_w: u32 = (d * (mi / 8)) * @as(u32, exp_bits);
         const w_stride: u32 = gate_w + up_w + down_w; // 1,572,864
         const gate_s: u32 = mi * (d / 16);
         const up_s: u32 = gate_s;
@@ -875,6 +982,7 @@ const ExpertCache = struct {
         return .{
             .slots = slots,
             .half_slots = half_slots,
+            .exp_bits = exp_bits,
             .w_stride = w_stride,
             .s_stride = s_stride,
             .gate_w = gate_w,
@@ -1431,6 +1539,7 @@ pub fn main(init: std.process.Init) !void {
     const start_tok: u32 = if (args.len >= 5) try std.fmt.parseInt(u32, args[4], 10) else 760;
     const logits_path: ?[]const u8 = if (args.len >= 6) args[5] else null;
 
+    const exp_bits: u8 = envExpBits();
     const pipes = [_]c.TfVkSpv{
         spv(&spv_hc_wb_norm, 5, 20),
         spv(&spv_q8_gemv, 5, 20),
@@ -1440,7 +1549,7 @@ pub fn main(init: std.process.Init) !void {
         spv(&spv_gdn_recur, 7, 20),
         spv(&spv_writeback, 3, 12),
         spv(&spv_router_route, 5, 12),
-        spv(&spv_moe_nvfp4, 8, 36),
+        if (exp_bits == 2) spv(&spv_moe_q2, 8, 36) else if (exp_bits == 3) spv(&spv_moe_q3, 8, 36) else spv(&spv_moe_nvfp4, 8, 36),
         spv(&spv_swiglu, 3, 4),
         spv(&spv_shared_gua, 8, 8),
         spv(&spv_moe_combine, 3, 8),
@@ -1450,7 +1559,7 @@ pub fn main(init: std.process.Init) !void {
         spv(&spv_ple_conv, 5, 12),
         spv(&spv_router_logits, 4, 8),
         spv(&spv_route_topk, 3, 8),
-        spv(&spv_moe_gate_up_silu, 9, 32),
+        if (exp_bits == 2) spv(&spv_moe_gate_up_silu_q2, 9, 32) else if (exp_bits == 3) spv(&spv_moe_gate_up_silu_q3, 9, 32) else spv(&spv_moe_gate_up_silu, 9, 32),
         spv(&spv_argmax_p1, 4, 4),
         spv(&spv_argmax_p2, 4, 0),
         spv(&spv_q8_gemv_sn, 5, 20),
@@ -1465,8 +1574,8 @@ pub fn main(init: std.process.Init) !void {
         spv(&spv_q4_gemv_sn, 5, 20),
         spv(&spv_q4_gemv_m2, 5, 24),
         spv(&spv_q4_gemv_sn_m2, 5, 24),
-        spv(&spv_moe_gate_up_silu_m2, 8, 36),
-        spv(&spv_moe_nvfp4_m2, 7, 36),
+        if (exp_bits == 2) spv(&spv_moe_gate_up_silu_q2_m2, 8, 36) else if (exp_bits == 3) spv(&spv_moe_gate_up_silu_q3_m2, 8, 36) else spv(&spv_moe_gate_up_silu_m2, 8, 36),
+        if (exp_bits == 2) spv(&spv_moe_q2_m2, 7, 36) else if (exp_bits == 3) spv(&spv_moe_q3_m2, 7, 36) else spv(&spv_moe_nvfp4_m2, 7, 36),
         spv(&spv_shared_gua_q4, 8, 8),
         spv(&spv_shared_gua_q4_m2, 8, 8),
         spv(&spv_hc_up_mix_q4, 6, 12),
@@ -1607,7 +1716,7 @@ pub fn main(init: std.process.Init) !void {
     const b_logits = try VkBuf.alloc(vk, m2_mult * VOCAB * 2);
 
     // Expert cache in mapped GPU slot buffers (with 4-thread parallel pread pool).
-    var ec = try ExpertCache.init(a, vk, cache_mb, MI, D);
+    var ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits);
     defer ec.deinit(a);
     try ec.startWorkers(a, dir, &r);
 
