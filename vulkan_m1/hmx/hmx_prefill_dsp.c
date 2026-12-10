@@ -131,8 +131,8 @@ static void power_up_turbo(void) {
     req.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
     req.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
     req.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
-    req.dcvs_v3.set_sleep_disable = TRUE;
-    req.dcvs_v3.sleep_disable = TRUE;
+    req.dcvs_v3.set_sleep_disable = FALSE;
+    req.dcvs_v3.sleep_disable = FALSE;
     req.dcvs_v3.set_latency = TRUE;
     req.dcvs_v3.latency = 100;
     HAP_power_set((void *)&g_pstate, &req);
