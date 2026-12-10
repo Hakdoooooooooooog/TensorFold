@@ -23,6 +23,7 @@ shaders were written for that GPU; others are untested.
 | `requant_mtp_nvfp4.py` | Makes the draft-head file (below) |
 | `verify_gpu_refs.sh`, `gpu_reference_chats.json` | A three-turn chat whose logits must hash to the stored values |
 | `verify_teacher.sh` | Per-step logits against a CPU reference run of the same token ids |
+| `verify_prefill_chunk.sh` | Chunked (layer-major) prefill against the default prefill: same ids and logits hash, prefill speed |
 | `power_ablation.sh` | Battery power while decoding, split into GPU work and flash reads |
 
 The checkpoint is admitted by the repository's own Qwen4 reader (`zig/src/families/qwen4`), the prompt is built by
@@ -101,6 +102,8 @@ Read by the library (`vk_engine.zig`, `vk_android_chat.zig`):
 | `TF_VK_CHAT_MAX_TOKENS` | Longest reply in tokens, 1 to 1024 (default 256); `TF_CPU_CHAT_MAX_TOKENS` is read when it is unset |
 | `TF_VK_DISABLE_PREFIX_REUSE` | `1` computes the whole conversation again each turn |
 | `TF_VK_LOGITS_SHA` | `1` prints a hash of each turn's logits (`verify_gpu_refs.sh`) |
+| `TF_VK_PREFILL_CHUNK` | Prompt tokens per layer-major prefill chunk, 2 to 512 (off when unset or 0); see below |
+| `TF_VK_PRINT_IDS` | `1` prints each turn's generated token ids |
 
 Read by the command-line binaries alone (`model40_main.zig`):
 
@@ -119,6 +122,23 @@ Read by the command-line binaries alone (`model40_main.zig`):
 | `TF_VK_GPU_ONLY`, `TF_VK_IO_ONLY`, `TF_VK_IO_ONLY_MISSES`, `TF_VK_CADENCE_MS` | Run the GPU work or the flash reads alone at a fixed pace (`power_ablation.sh`) |
 | `TF_VK_SIGTEST` | `1` installs an empty SIGUSR1 handler and reports the signals and retried reads at the end |
 
+## Chunked prefill
+
+By default the prompt is prefilled the way replies are decoded: one pass through all 40 layers per token (per
+token pair with the draft head), and each pass reads the routed experts it picks from flash. With
+`TF_VK_PREFILL_CHUNK=N` the prompt goes through the model a layer at a time, N tokens together:
+
+1. The attention / linear-attention half of layer L runs for every token of the chunk in order (the recurrent
+   state, the KV cache and the convolution banks advance token by token, as before), and each token's router picks
+   and MLP inputs are kept.
+2. The union of the chunk's picks for layer L is read once and pinned in the expert cache.
+3. The expert MLP half of layer L runs for every token from its kept inputs.
+
+Each token, or token pair with the draft head, runs the same kernels on the same inputs as the default path, so
+the logits are bit-identical; only the expert reads change. The last prompt token (or pair) still goes through the
+default path for its logits, and the draft head gets the same per-token updates. The chunk adds about 80 KB of
+GPU buffers per token pair (about 2.7 MB at N=64) and needs an expert cache of at least 320 slots, else it stays off.
+
 ## Checks on a phone
 
 The verify scripts need `adb`, and `ADB_SERIAL` plus either `MODEL_DIR` (the model folder on the phone) or
@@ -128,6 +148,7 @@ binaries and the library to `/data/local/tmp` first.
 ```sh
 sh vulkan_m1/verify_gpu_refs.sh                      # three chat turns, TF_VK_Q4=0, against gpu_reference_chats.json
 sh vulkan_m1/verify_teacher.sh <cpu_logits.bin> 192  # per-step logits against a CPU reference
+sh vulkan_m1/verify_prefill_chunk.sh                 # TF_VK_PREFILL_CHUNK=64 against the default prefill
 ```
 
 The stored hashes were taken on a Galaxy Z Fold8 with 8-bit dense weights. Another GPU or driver may round
