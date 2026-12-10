@@ -7,8 +7,7 @@
 #include "HAP_compute_res.h"
 #include <hexagon_types.h>
 #include "hvx_hexagon_protos.h"
-#include <hvx_internal.h>
-#include "qhblas_hmx.h"
+#include "hmx_mit_kernels.h"
 #include "hmx_prefill.h"
 
 #define HMX_TILE_M 32U
@@ -35,16 +34,6 @@ static lock_kind_t pick_lock_api(void) {
     if (cap & HAP_COMPUTE_RES_HMX_LOCK4) return LOCK_4;
     if (cap & HAP_COMPUTE_RES_AUTONOMOUS_PREEMPTION) return LOCK_3;
     return LOCK_LEGACY;
-}
-
-static void init_bias_block(uint8_t *bias_ptr) {
-    memset(bias_ptr, 0, HMX_TILE_M * HMX_TILE_N * sizeof(__fp16));
-    uint32_t *bias_lo = (uint32_t *)bias_ptr;
-    uint32_t *bias_hi = (uint32_t *)(bias_ptr + 128);
-    for (int ch = 0; ch < 32; ch++) {
-        bias_lo[ch] = 0x00003C00u; /* scale=1.0 fp16, out_bias=0 */
-        bias_hi[ch] = 0x00000000u; /* in_bias=0, passthrough */
-    }
 }
 
 static inline void hvx_copy_128(uint8_t *dst, const uint8_t *src, size_t bytes) {
@@ -209,17 +198,17 @@ int hmx_prefill_gemm_q4(
     size_t need_q4 = (size_t)n_ntiles * (size_t)n_ktiles * q4_tile_bytes;
     if (A_fp16Len < M * K || (size_t)B_q4Len < need_q4 || C_fp16Len < M * N) return AEE_EBADPARM;
 
-    size_t a_tile_bytes = (size_t)HMX_TILE_M * K_TILE * sizeof(__fp16);
-    size_t a_all_bytes = (size_t)n_ktiles * (size_t)n_mtiles * a_tile_bytes;
-    size_t bias_off_from_b = ((size_t)K_TILE * HMX_TILE_N + (size_t)HMX_TILE_M * HMX_TILE_N) * sizeof(__fp16);
-    size_t c_tile_bytes = (size_t)HMX_TILE_M * HMX_TILE_N * sizeof(__fp16);
+    size_t a_tile_bytes = (size_t)HMX_TILE_M * K_TILE * sizeof(__fp16); /* 32 KB */
+    size_t a_all_bytes  = (size_t)n_ktiles * (size_t)n_mtiles * a_tile_bytes;
+    size_t b_tile_bytes = (size_t)K_TILE * HMX_TILE_N * sizeof(__fp16); /* 64 KB */
+    size_t c_tile_bytes = (size_t)HMX_TILE_M * HMX_TILE_N * sizeof(__fp16); /* 4 KB */
 
-    size_t off_a_tmp = (a_all_bytes + 4095U) & ~4095U;
-    size_t off_b = off_a_tmp + a_tile_bytes;
-    size_t off_bias = off_b + bias_off_from_b;
-    size_t off_c_hmx = off_bias + c_tile_bytes;
-    size_t off_c_tmp = off_c_hmx + c_tile_bytes;
-    size_t off_acc = off_c_tmp + c_tile_bytes;
+    size_t off_a_tmp  = (a_all_bytes + 4095U) & ~4095U;
+    size_t off_b      = off_a_tmp + a_tile_bytes;
+    size_t off_scales = off_b + b_tile_bytes;
+    size_t off_c_hmx  = off_scales + 4096U;
+    size_t off_c_tmp  = off_c_hmx + c_tile_bytes;
+    size_t off_acc    = off_c_tmp + c_tile_bytes;
     size_t total_vtcm = off_acc + (size_t)n_mtiles * c_tile_bytes;
     if (total_vtcm > VTCM_REQ) return AEE_ENOMEMORY;
 
@@ -241,19 +230,21 @@ int hmx_prefill_gemm_q4(
     }
     if (!locked) return rc != AEE_SUCCESS ? rc : AEE_EFAILED;
 
-    uint8_t *vtcm_a_all = g_vtcm;
-    uint8_t *vtcm_a_tmp = g_vtcm + off_a_tmp;
-    uint8_t *vtcm_b     = g_vtcm + off_b;
-    uint8_t *vtcm_bias  = g_vtcm + off_bias;
-    uint8_t *vtcm_c_hmx = g_vtcm + off_c_hmx;
-    uint8_t *vtcm_c_tmp = g_vtcm + off_c_tmp;
-    uint8_t *vtcm_acc   = g_vtcm + off_acc;
-    init_bias_block(vtcm_bias);
+    uint8_t *vtcm_a_all  = g_vtcm;
+    uint8_t *vtcm_a_tmp  = g_vtcm + off_a_tmp;
+    uint8_t *vtcm_b      = g_vtcm + off_b;
+    uint8_t *vtcm_scales = g_vtcm + off_scales;
+    uint8_t *vtcm_c_hmx  = g_vtcm + off_c_hmx;
+    uint8_t *vtcm_c_tmp  = g_vtcm + off_c_tmp;
+    uint8_t *vtcm_acc    = g_vtcm + off_acc;
+
+    hmx_mit_init_unit_scales(vtcm_scales);
+    hmx_mit_set_bias(vtcm_scales);
 
     const uint8_t *b_base = (const uint8_t *)B_q4;
     __fp16 *c_out = (__fp16 *)C_fp16;
 
-    /* 1. Pack A[M x K] into VTCM (zero-padding rows >= M) */
+    /* 1. Pack A[M x K] into VTCM HMX activation tiles (zero-padding rows >= M) */
     for (uint32_t kti = 0; kti < n_ktiles; kti++) {
         for (uint32_t mi = 0; mi < n_mtiles; mi++) {
             uint8_t *dst_a = vtcm_a_all + ((size_t)kti * n_mtiles + mi) * a_tile_bytes;
@@ -268,11 +259,12 @@ int hmx_prefill_gemm_q4(
                     memset(dst_row, 0, K_TILE * sizeof(__fp16));
                 }
             }
-            qhblas_hmx_transfer_row_ahf((__fp16 *)vtcm_a_tmp, dst_a, K_TILE);
+            hmx_mit_interleave_act_32xK(dst_a, (const __fp16 *)vtcm_a_tmp, K_TILE);
         }
     }
 
-    /* 2. Stream Q4 B tiles -> HVX dequant into VTCM -> HMX GEMM -> HVX accumulate */
+    /* 2. Stream Q4 B tiles -> HVX dequant into VTCM -> MIT HMX GEMM -> HVX accumulate */
+    const uint32_t n_sub_k = K_TILE / HMX_FP16_TILE_N_COLS; /* 16 */
     size_t total_btiles = (size_t)n_ntiles * (size_t)n_ktiles;
     for (uint32_t ni = 0; ni < n_ntiles; ni++) {
         for (uint32_t kti = 0; kti < n_ktiles; kti++) {
@@ -286,12 +278,13 @@ int hmx_prefill_gemm_q4(
             for (uint32_t mi = 0; mi < n_mtiles; mi++) {
                 uint8_t *a_tile = vtcm_a_all + ((size_t)kti * n_mtiles + mi) * a_tile_bytes;
                 uint8_t *acc_tile = vtcm_acc + (size_t)mi * c_tile_bytes;
-                __fp16 *mpy_out = (kti == 0) ? (__fp16 *)acc_tile : (__fp16 *)vtcm_c_tmp;
-                int32_t kr = qhblas_hmx_matrix_matrix_mpy_ahf(
-                    a_tile, vtcm_b, vtcm_c_hmx, mpy_out,
-                    HMX_TILE_M, K_TILE, HMX_TILE_N
-                );
-                if (kr != 0) { rc = AEE_EFAILED; goto cleanup; }
+                uint8_t *deint_dst = (kti == 0) ? acc_tile : vtcm_c_tmp;
+
+                /* Two 32x32 HMX matmuls covering columns 0..31 and 32..63 */
+                hmx_mit_mpy_32x32(a_tile, vtcm_b,          vtcm_c_hmx,          n_sub_k);
+                hmx_mit_mpy_32x32(a_tile, vtcm_b + 32768U, vtcm_c_hmx + 2048U,  n_sub_k);
+                hmx_mit_deinterleave_32x64(deint_dst, vtcm_c_hmx, vtcm_c_hmx + 2048U);
+
                 if (kti > 0) {
                     hvx_add_fp16_32x64(acc_tile, vtcm_c_tmp);
                 }
@@ -309,7 +302,6 @@ int hmx_prefill_gemm_q4(
         }
     }
 
-cleanup:
     if (locked) {
         if (g_lkind == LOCK_4) {
             if (hmx_busy) *hmx_busy = 0U;
