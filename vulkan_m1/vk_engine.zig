@@ -381,6 +381,25 @@ fn openDirect(path: [*:0]const u8) std.c.fd_t {
     } else return -1;
 }
 
+// Verify O_DIRECT actually populates user memory (some Android FUSE mounts accept
+// O_DIRECT and return count > 0 while leaving the destination buffer untouched).
+fn openVerifiedDirect(path: [*:0]const u8, buf_fd: std.c.fd_t) std.c.fd_t {
+    const dfd = openDirect(path);
+    if (dfd < 0) return -1;
+    var ref: [4096]u8 align(4096) = undefined;
+    var dir: [4096]u8 align(4096) = undefined;
+    if (!preadAll(buf_fd, &ref, 0)) {
+        _ = std.c.close(dfd);
+        return -1;
+    }
+    @memset(&dir, ref[0] ^ 0x55);
+    if (!preadAll(dfd, &dir, 0) or !std.mem.eql(u8, &ref, &dir)) {
+        _ = std.c.close(dfd);
+        return -1;
+    }
+    return dfd;
+}
+
 fn preadAll(fd: std.c.fd_t, dst: []u8, off: u64) bool {
     var done: usize = 0;
     while (done < dst.len) {
@@ -589,7 +608,7 @@ const ExpertCache = struct {
         for (0..ec.n_shards) |i| {
             ec.buf_fds[i] = files[i].file.handle;
             if (want_odirect) {
-                const fd = openDirect(files[i].path.ptr);
+                const fd = openVerifiedDirect(files[i].path.ptr, ec.buf_fds[i]);
                 if (fd >= 0) {
                     ec.dir_fds[i] = fd;
                     ec.use_odirect[i] = true;
@@ -639,7 +658,7 @@ const ExpertCache = struct {
                         ec.buf_fds[fi] = bfd;
                         ec.mtp_sidecar_fd = bfd;
                         if (want_odirect) {
-                            const dfd = openDirect(p.ptr);
+                            const dfd = openVerifiedDirect(p.ptr, bfd);
                             if (dfd >= 0) {
                                 ec.dir_fds[fi] = dfd;
                                 ec.use_odirect[fi] = true;
