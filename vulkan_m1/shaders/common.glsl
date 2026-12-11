@@ -51,11 +51,18 @@ float fp8_e4m3(uint8_t code) {
     return uintBitsToFloat(sign | ((e + 120u) << 23u) | (m << 20u));
 }
 
+shared float sh_sg_red[16];
+
 float xor_reduce32(float v) {
-    v += subgroupShuffleXor(v, 16u);
     v += subgroupShuffleXor(v, 8u);
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);
     v += subgroupShuffleXor(v, 1u);
-    return v;
+    uint sg = gl_LocalInvocationID.x >> 4u;
+    uint sl = gl_LocalInvocationID.x & 15u;
+    if (sl == 0u) sh_sg_red[sg] = v;
+    barrier();
+    float res = sh_sg_red[sg] + sh_sg_red[sg ^ 1u];
+    barrier();
+    return res;
 }

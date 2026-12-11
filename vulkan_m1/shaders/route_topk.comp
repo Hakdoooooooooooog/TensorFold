@@ -1,8 +1,7 @@
 #version 450
 #include "common.glsl"
 
-// Top-8 softmax route + shared gate from FP32 router logits [257].
-// Dispatch: (1, 1, 1) with 64 threads (1 Adreno wave).
+// Top-8 softmax route + shared gate from FP32 router logits [257] (4 x 16-lane subgroups).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer LogBuf { float LOGS[]; };
@@ -14,8 +13,14 @@ layout(push_constant) uniform PC {
     uint topk;    // 8
 } pc;
 
+shared float sh_bv[4];
+shared uint sh_bi[4];
+shared uint sh_best_i;
+
 void main() {
-    uint tid = gl_LocalInvocationID.x; // 0..63 (1 full Adreno wave)
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 4u;
+    uint sl = tid & 15u;
     uint idx0 = tid;
     uint idx1 = tid + 64u;
     uint idx2 = tid + 128u;
@@ -35,8 +40,7 @@ void main() {
         if (v2 > bv || (v2 == bv && idx2 < bi)) { bv = v2; bi = idx2; }
         if (v3 > bv || (v3 == bv && idx3 < bi)) { bv = v3; bi = idx3; }
 
-        // 6-step subgroup butterfly reduction across 64-lane wave (exact tie-break: smaller index wins).
-        for (uint mask = 32u; mask > 0u; mask >>= 1u) {
+        for (uint mask = 8u; mask > 0u; mask >>= 1u) {
             float ov = subgroupShuffleXor(bv, mask);
             uint oi = subgroupShuffleXor(bi, mask);
             if (ov > bv || (ov == bv && oi < bi)) {
@@ -44,17 +48,36 @@ void main() {
                 bi = oi;
             }
         }
-        if (bi == idx0) v0 = -3.402823466e38;
-        else if (bi == idx1) v1 = -3.402823466e38;
-        else if (bi == idx2) v2 = -3.402823466e38;
-        else if (bi == idx3) v3 = -3.402823466e38;
+        if (sl == 0u) {
+            sh_bv[sg] = bv;
+            sh_bi[sg] = bi;
+        }
+        barrier();
 
         if (tid == 0u) {
-            PICKS[t] = bi;
-            if (t == 0u) top_v = bv;
-            ex[t] = exp(bv - top_v);
+            float gbv = sh_bv[0];
+            uint gbi = sh_bi[0];
+            for (uint s = 1u; s < 4u; ++s) {
+                float ov = sh_bv[s];
+                uint oi = sh_bi[s];
+                if (ov > gbv || (ov == gbv && oi < gbi)) {
+                    gbv = ov;
+                    gbi = oi;
+                }
+            }
+            sh_best_i = gbi;
+            PICKS[t] = gbi;
+            if (t == 0u) top_v = gbv;
+            ex[t] = exp(gbv - top_v);
             total += ex[t];
         }
+        barrier();
+
+        uint best = sh_best_i;
+        if (best == idx0) v0 = -3.402823466e38;
+        else if (best == idx1) v1 = -3.402823466e38;
+        else if (best == idx2) v2 = -3.402823466e38;
+        else if (best == idx3) v3 = -3.402823466e38;
     }
     if (tid == 0u) {
         for (uint t = 0u; t < pc.topk; ++t) {
