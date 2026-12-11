@@ -36,16 +36,14 @@ LIBC
 build_harness() {
   compile_shaders
   write_libc 35 "$VK_OUT_DIR/libc35.txt"
-  "$TOOL/bin/aarch64-linux-android35-clang" -O3 -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0.o"
-  "$ZIG" build-exe -O ReleaseFast \
+  "$TOOL/bin/aarch64-linux-android35-clang" -O3 -fPIC -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0.o"
+  "$ZIG" build-obj -fPIC -O ReleaseFast \
     -target aarch64-linux-android \
     -mcpu baseline \
     --libc "$VK_OUT_DIR/libc35.txt" \
+    -lc \
     -I "$ROOT/vulkan_m1" \
     -I "$SYSROOT/usr/include" \
-    -L "$SYSROOT/usr/lib/aarch64-linux-android/35" \
-    -lc -lvulkan \
-    "$VK_OUT_DIR/vk_layer0.o" \
     --dep qwen4 --dep hybrid_ngram \
     -Mroot="$ROOT/vulkan_m1/$1" \
     --dep core --dep hybrid_ngram --dep sys \
@@ -58,6 +56,10 @@ build_harness() {
     -Mprofile="$ROOT/zig/src/core/profile.zig" \
     -Msave_guard="$ROOT/zig/src/core/save_guard.zig" \
     -Mcheckpoint_config="$ROOT/zig/src/core/checkpoint_config.zig" \
-    -femit-bin="$VK_OUT_DIR/$2"
+    -femit-bin="$VK_OUT_DIR/$2.o"
+  "$TOOL/bin/aarch64-linux-android35-clang" -O2 \
+    -L "$SYSROOT/usr/lib/aarch64-linux-android/35" \
+    "$VK_OUT_DIR/$2.o" "$VK_OUT_DIR/vk_layer0.o" \
+    -lvulkan -lm -o "$VK_OUT_DIR/$2"
   ls -lh "$VK_OUT_DIR/$2"
 }

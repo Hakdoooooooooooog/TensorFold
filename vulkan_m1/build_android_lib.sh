@@ -11,16 +11,13 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
 "$CLANG28" -O3 -fPIC -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0_pic.o"
 "$CLANG28" -O3 -fPIC -march=armv8.2-a+fp16 -c "$ROOT/vulkan_m1/vk_hmx_bridge.c" -o "$VK_OUT_DIR/vk_hmx_bridge_pic.o"
 
-"$ZIG" build-lib -dynamic --name tensorfold_vulkan -O ReleaseFast \
+"$ZIG" build-obj -fPIC -O ReleaseFast \
   -target aarch64-linux-android \
   -mcpu baseline \
   --libc "$VK_OUT_DIR/libc28.txt" \
+  -lc \
   -I "$ROOT/vulkan_m1" \
   -I "$SYSROOT/usr/include" \
-  -L "$LIB28" \
-  -lc -lvulkan -lm \
-  "$VK_OUT_DIR/vk_layer0_pic.o" \
-  "$VK_OUT_DIR/vk_hmx_bridge_pic.o" \
   --dep qwen4 --dep hybrid_ngram --dep tokenizer --dep template \
   -Mroot="$ROOT/vulkan_m1/vk_android_chat.zig" \
   --dep core --dep hybrid_ngram --dep sys \
@@ -38,8 +35,15 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
   -Mprofile="$ROOT/zig/src/core/profile.zig" \
   -Msave_guard="$ROOT/zig/src/core/save_guard.zig" \
   -Mcheckpoint_config="$ROOT/zig/src/core/checkpoint_config.zig" \
-  -z max-page-size=16384 -z common-page-size=16384 \
-  -femit-bin="$VK_OUT_DIR/libtensorfold_vulkan.so"
+  -femit-bin="$VK_OUT_DIR/tensorfold_vulkan.o"
+
+"$CLANG28" -shared -Wl,-soname,libtensorfold_vulkan.so \
+  -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+  -L "$LIB28" \
+  "$VK_OUT_DIR/tensorfold_vulkan.o" \
+  "$VK_OUT_DIR/vk_layer0_pic.o" \
+  "$VK_OUT_DIR/vk_hmx_bridge_pic.o" \
+  -lvulkan -lm -o "$VK_OUT_DIR/libtensorfold_vulkan.so"
 
 # A small command-line chat that calls the library the way an app's JNI bridge does: one process, one turn per argument.
 cat > "$VK_OUT_DIR/chat_cli.c" <<'CLI'
