@@ -44,7 +44,13 @@ fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     defer compiled.deinit();
     var context: std.json.ObjectMap = .empty;
     defer context.deinit(temp);
-    try context.put(temp, "enable_thinking", .{ .bool = false });
+    const effort_env: []const u8 = if (std.c.getenv("TF_VK_REASONING_EFFORT")) |v| std.mem.span(v) else "off";
+    if (std.mem.eql(u8, effort_env, "low") or std.mem.eql(u8, effort_env, "high") or std.mem.eql(u8, effort_env, "xhigh")) {
+        try context.put(temp, "enable_thinking", .{ .bool = true });
+        try context.put(temp, "reasoning_effort", .{ .string = effort_env });
+    } else {
+        try context.put(temp, "enable_thinking", .{ .bool = false });
+    }
     const result = try template.renderMarked(temp, &compiled, messages.value, .null, .{ .object = context }, specials.value, true, null, null);
     const own = try a.dupe(u8, result.s);
     errdefer a.free(own);
@@ -304,7 +310,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text0 = try tokenizer.decode(a, generated.items, true);
+            const text0 = try tokenizer.decode(a, generated.items, false);
             defer a.free(text0);
             callback(ctx, text0.ptr, text0.len);
             t_last = nowNs();
@@ -323,7 +329,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
                 try generated.append(a, pr.id0);
-                const text1 = try tokenizer.decode(a, generated.items, true);
+                const text1 = try tokenizer.decode(a, generated.items, false);
                 defer a.free(text1);
                 callback(ctx, text1.ptr, text1.len);
                 t_last = nowNs();
@@ -354,7 +360,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text = try tokenizer.decode(a, generated.items, true);
+            const text = try tokenizer.decode(a, generated.items, false);
             defer a.free(text);
             callback(ctx, text.ptr, text.len);
             t_last = nowNs();
